@@ -17,7 +17,7 @@ PREFECT_AVAILABLE = False
 flow = None
 task = None
 get_run_logger = None
-prefect_get_logger = None
+prefect_error_report_flow = None
 
 
 DEFAULT_PATTERNS = ["*.json", "*.yaml", "*.yml", "*.ini", "*.cfg", "*.conf"]
@@ -175,13 +175,29 @@ def _build_event(file_path: Path, status: str, is_qualified: bool, is_handed_off
     }
 
 
-def _emit_prefect_system_error(message: str) -> None:
-    if not PREFECT_AVAILABLE or prefect_get_logger is None:
+def _emit_prefect_error_run(message: str, source: str = "file_collect") -> None:
+    global prefect_error_report_flow
+    if not init_prefect_modules():
         return
+
+    if prefect_error_report_flow is None:
+        @flow(name="文件采集错误上报", log_prints=True)
+        def _prefect_error_report_flow(error_message: str, error_source: str) -> None:
+            logger = get_run_logger()
+            logger.error("source=%s error=%s", error_source, error_message)
+            raise RuntimeError(f"{error_source}: {error_message}")
+
+        prefect_error_report_flow = _prefect_error_report_flow
+
+    run_name = f"错误上报-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     try:
-        prefect_get_logger("file_collect").error(message)
+        prefect_error_report_flow.with_options(flow_run_name=run_name)(
+            error_message=message,
+            error_source=source,
+            return_state=True,
+        )
     except Exception:
-        # Prefect 不可达时忽略，不能影响主流程
+        # Prefect 不可达或上报失败时忽略，不能影响主流程
         pass
 
 
@@ -210,9 +226,10 @@ def _log_runtime_error(cfg: AppConfig, file_path: Path, stage: str, exc: Excepti
         except Exception:
             pass
     else:
-        _emit_prefect_system_error(
+        _emit_prefect_error_run(
             f"runtime_error stage={stage} file={error_event['file_path']} "
-            f"error={type(exc).__name__}: {exc} traceback={trace}"
+            f"error={type(exc).__name__}: {exc} traceback={trace}",
+            source="runtime_error",
         )
 
 
@@ -262,8 +279,9 @@ def process_file(path: Path, cfg: AppConfig, prefect_logger=None) -> None:
                 "result": f"Prefect 上报失败，已忽略: {exc}",
             }
             log_event(Path(cfg.log_dir), fallback_event)
-            _emit_prefect_system_error(
-                f"prefect_log_failed file={event['file_path']} error={type(exc).__name__}: {exc}"
+            _emit_prefect_error_run(
+                f"prefect_log_failed file={event['file_path']} error={type(exc).__name__}: {exc}",
+                source="prefect_log_failed",
             )
 
 
@@ -332,6 +350,11 @@ def run_collector(cfg: AppConfig, prefect_logger=None) -> None:
                         existing.processed = True
                 except Exception as exc:
                     _log_runtime_error(cfg, file_path, "scan_or_process", exc, prefect_logger=prefect_logger)
+                    if PREFECT_AVAILABLE:
+                        _emit_prefect_error_run(
+                            f"run_collector_exception file={file_path} error={type(exc).__name__}: {exc}",
+                            source="run_collector_exception",
+                        )
                     if existing is not None:
                         existing.processed = True
 
@@ -363,18 +386,16 @@ def clear_prefect_runtime_config() -> None:
 
 
 def init_prefect_modules() -> bool:
-    global PREFECT_AVAILABLE, flow, task, get_run_logger, prefect_get_logger
+    global PREFECT_AVAILABLE, flow, task, get_run_logger
     if PREFECT_AVAILABLE:
         return True
 
     try:
         from prefect import flow as _flow, get_run_logger as _get_run_logger, task as _task
-        from prefect.logging import get_logger as _prefect_get_logger
 
         flow = _flow
         task = _task
         get_run_logger = _get_run_logger
-        prefect_get_logger = _prefect_get_logger
         PREFECT_AVAILABLE = True
         return True
     except Exception:
@@ -382,7 +403,6 @@ def init_prefect_modules() -> bool:
         flow = None
         task = None
         get_run_logger = None
-        prefect_get_logger = None
         return False
 
 
@@ -472,9 +492,10 @@ def main() -> int:
                         "result": degrade_event["result"],
                     }
                 )
-                _emit_prefect_system_error(
+                _emit_prefect_error_run(
                     f"prefect_degraded_to_local watch_dir={degrade_event['file_path']} "
-                    f"error={type(retry_exc).__name__}: {retry_exc}"
+                    f"error={type(retry_exc).__name__}: {retry_exc}",
+                    source="prefect_degraded_to_local",
                 )
 
     run_collector(cfg)
