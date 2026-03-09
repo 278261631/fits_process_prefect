@@ -19,6 +19,7 @@
     "api_url": "http://127.0.0.1:4200/api",
     "api_key": "",
     "profile": "default",
-    "flow_name": "file-collect-daemon"
+    "flow_name": "file-collect-daemon",
+    "flow_run_name_prefix": "文件采集运行"
   }
 }

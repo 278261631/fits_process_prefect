@@ -42,6 +42,7 @@ python collector.py --config ./config.json
 - `prefect.api_key`: Prefect Cloud/Server Token（本机可留空）
 - `prefect.profile`: Prefect Profile 名称
 - `prefect.flow_name`: Prefect Flow 名称
+- `prefect.flow_run_name_prefix`: Prefect Run 名称前缀（可用中文，实际名称会拼接时间戳）
 
 程序会默认始终尝试使用 Prefect；如果 Prefect 不可用或运行异常，会自动降级为本地模式继续运行。
 

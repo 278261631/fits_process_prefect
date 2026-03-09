@@ -46,6 +46,7 @@ class PrefectConfig:
     api_key: str = ""
     profile: str = "default"
     flow_name: str = "file-collect-daemon"
+    flow_run_name_prefix: str = "文件采集运行"
 
 
 @dataclass
@@ -97,6 +98,7 @@ def load_config(config_path: Path) -> AppConfig:
         api_key=prefect_raw.get("api_key", ""),
         profile=prefect_raw.get("profile", "default"),
         flow_name=prefect_raw.get("flow_name", "file-collect-daemon"),
+        flow_run_name_prefix=prefect_raw.get("flow_run_name_prefix", "文件采集运行"),
     )
     return AppConfig(
         watch_dir=raw.get("watch_dir", "."),
@@ -388,7 +390,10 @@ def run_prefect_flow(cfg: AppConfig) -> None:
     if not init_prefect_modules():
         raise RuntimeError("Prefect modules unavailable")
 
-    @flow(name=cfg.prefect.flow_name, log_prints=True)
+    run_name_prefix = cfg.prefect.flow_run_name_prefix or "文件采集运行"
+    run_name = f"{run_name_prefix}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+    @flow(name=cfg.prefect.flow_name, flow_run_name=run_name, log_prints=True)
     def dynamic_prefect_flow() -> None:
         logger = get_run_logger()
         run_collector(cfg, prefect_logger=logger)
