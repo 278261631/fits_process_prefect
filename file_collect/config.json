@@ -18,7 +18,7 @@
     "mode": "local",
     "api_url": "http://127.0.0.1:4200/api",
     "api_key": "",
-    "profile": "local",
+    "profile": "default",
     "flow_name": "file-collect-daemon"
   }
 }

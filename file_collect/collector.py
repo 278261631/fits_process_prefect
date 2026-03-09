@@ -13,14 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict
 
-try:
-    from prefect import flow, get_run_logger, task
-
-    PREFECT_AVAILABLE = True
-except Exception:
-    PREFECT_AVAILABLE = False
-    flow = None
-    task = None
+PREFECT_AVAILABLE = False
+flow = None
+task = None
+get_run_logger = None
+prefect_get_logger = None
 
 
 DEFAULT_PATTERNS = ["*.json", "*.yaml", "*.yml", "*.ini", "*.cfg", "*.conf"]
@@ -47,7 +44,7 @@ class PrefectConfig:
     mode: str = "local"  # local | server | cloud
     api_url: str = "http://127.0.0.1:4200/api"
     api_key: str = ""
-    profile: str = "local"
+    profile: str = "default"
     flow_name: str = "file-collect-daemon"
 
 
@@ -98,7 +95,7 @@ def load_config(config_path: Path) -> AppConfig:
         mode=prefect_raw.get("mode", "local"),
         api_url=prefect_raw.get("api_url", "http://127.0.0.1:4200/api"),
         api_key=prefect_raw.get("api_key", ""),
-        profile=prefect_raw.get("profile", "local"),
+        profile=prefect_raw.get("profile", "default"),
         flow_name=prefect_raw.get("flow_name", "file-collect-daemon"),
     )
     return AppConfig(
@@ -176,6 +173,16 @@ def _build_event(file_path: Path, status: str, is_qualified: bool, is_handed_off
     }
 
 
+def _emit_prefect_system_error(message: str) -> None:
+    if not PREFECT_AVAILABLE or prefect_get_logger is None:
+        return
+    try:
+        prefect_get_logger("file_collect").error(message)
+    except Exception:
+        # Prefect 不可达时忽略，不能影响主流程
+        pass
+
+
 def _log_runtime_error(cfg: AppConfig, file_path: Path, stage: str, exc: Exception, prefect_logger=None) -> None:
     trace = traceback.format_exc()
     error_event = {
@@ -200,6 +207,11 @@ def _log_runtime_error(cfg: AppConfig, file_path: Path, stage: str, exc: Excepti
             )
         except Exception:
             pass
+    else:
+        _emit_prefect_system_error(
+            f"runtime_error stage={stage} file={error_event['file_path']} "
+            f"error={type(exc).__name__}: {exc} traceback={trace}"
+        )
 
 
 def process_file(path: Path, cfg: AppConfig, prefect_logger=None) -> None:
@@ -248,6 +260,9 @@ def process_file(path: Path, cfg: AppConfig, prefect_logger=None) -> None:
                 "result": f"Prefect 上报失败，已忽略: {exc}",
             }
             log_event(Path(cfg.log_dir), fallback_event)
+            _emit_prefect_system_error(
+                f"prefect_log_failed file={event['file_path']} error={type(exc).__name__}: {exc}"
+            )
 
 
 def run_collector(cfg: AppConfig, prefect_logger=None) -> None:
@@ -322,6 +337,15 @@ def run_collector(cfg: AppConfig, prefect_logger=None) -> None:
 
 
 def apply_prefect_runtime_config(prefect_cfg: PrefectConfig) -> None:
+    mode = (prefect_cfg.mode or "local").lower()
+
+    if mode == "local":
+        # 本机模式显式指定默认 profile 和本机 API，避免读取到外部脏配置
+        os.environ["PREFECT_PROFILE"] = prefect_cfg.profile or "default"
+        os.environ["PREFECT_API_URL"] = prefect_cfg.api_url or "http://127.0.0.1:4200/api"
+        os.environ.pop("PREFECT_API_KEY", None)
+        return
+
     if prefect_cfg.profile:
         os.environ["PREFECT_PROFILE"] = prefect_cfg.profile
     if prefect_cfg.api_url:
@@ -330,19 +354,46 @@ def apply_prefect_runtime_config(prefect_cfg: PrefectConfig) -> None:
         os.environ["PREFECT_API_KEY"] = prefect_cfg.api_key
 
 
-if PREFECT_AVAILABLE:
+def clear_prefect_runtime_config() -> None:
+    os.environ.pop("PREFECT_PROFILE", None)
+    os.environ.pop("PREFECT_API_URL", None)
+    os.environ.pop("PREFECT_API_KEY", None)
 
-    @task(name="run-local-collector-task", log_prints=True)
-    def run_local_collector_task(cfg: AppConfig) -> None:
+
+def init_prefect_modules() -> bool:
+    global PREFECT_AVAILABLE, flow, task, get_run_logger, prefect_get_logger
+    if PREFECT_AVAILABLE:
+        return True
+
+    try:
+        from prefect import flow as _flow, get_run_logger as _get_run_logger, task as _task
+        from prefect.logging import get_logger as _prefect_get_logger
+
+        flow = _flow
+        task = _task
+        get_run_logger = _get_run_logger
+        prefect_get_logger = _prefect_get_logger
+        PREFECT_AVAILABLE = True
+        return True
+    except Exception:
+        PREFECT_AVAILABLE = False
+        flow = None
+        task = None
+        get_run_logger = None
+        prefect_get_logger = None
+        return False
+
+
+def run_prefect_flow(cfg: AppConfig) -> None:
+    if not init_prefect_modules():
+        raise RuntimeError("Prefect modules unavailable")
+
+    @flow(name=cfg.prefect.flow_name, log_prints=True)
+    def dynamic_prefect_flow() -> None:
         logger = get_run_logger()
         run_collector(cfg, prefect_logger=logger)
 
-    def run_prefect_flow(cfg: AppConfig) -> None:
-        @flow(name=cfg.prefect.flow_name, log_prints=True)
-        def dynamic_prefect_flow() -> None:
-            run_local_collector_task(cfg)
-
-        dynamic_prefect_flow()
+    dynamic_prefect_flow()
 
 
 def parse_args() -> argparse.Namespace:
@@ -366,30 +417,60 @@ def main() -> int:
 
     apply_prefect_runtime_config(cfg.prefect)
 
-    use_prefect = PREFECT_AVAILABLE
+    use_prefect = init_prefect_modules()
     if use_prefect:
         try:
             run_prefect_flow(cfg)
             return 0
         except Exception as exc:
-            # Prefect 无法使用时，自动降级到本地模式，保障采集不断
-            degrade_event = {
+            first_trace = traceback.format_exc()
+            retry_event = {
                 "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-                "status": "prefect_degraded_to_local",
+                "status": "prefect_retry_with_default_runtime",
                 "file_path": str(Path(cfg.watch_dir).resolve()),
-                "result": f"Prefect 启动/运行异常，切换本地模式: {exc}",
+                "is_qualified": "-",
+                "is_handed_off": "-",
+                "result": (
+                    "Prefect 首次启动失败，清理运行时配置后重试: "
+                    f"{type(exc).__name__}: {exc}; traceback={first_trace}"
+                ),
             }
-            log_event(Path(cfg.log_dir), degrade_event)
-            _emit_console(
-                {
-                    "timestamp": degrade_event["timestamp"],
-                    "status": degrade_event["status"],
-                    "is_qualified": "-",
-                    "is_handed_off": "-",
-                    "file_path": degrade_event["file_path"],
-                    "result": degrade_event["result"],
+            log_event(Path(cfg.log_dir), retry_event)
+            _emit_console(retry_event)
+
+            try:
+                clear_prefect_runtime_config()
+                os.environ["PREFECT_PROFILE"] = "default"
+                os.environ["PREFECT_API_URL"] = "http://127.0.0.1:4200/api"
+                run_prefect_flow(cfg)
+                return 0
+            except Exception as retry_exc:
+                retry_trace = traceback.format_exc()
+                # Prefect 无法使用时，自动降级到本地模式，保障采集不断
+                degrade_event = {
+                    "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+                    "status": "prefect_degraded_to_local",
+                    "file_path": str(Path(cfg.watch_dir).resolve()),
+                    "result": (
+                        "Prefect 启动/运行异常，重试后仍失败，切换本地模式: "
+                        f"{type(retry_exc).__name__}: {retry_exc}; traceback={retry_trace}"
+                    ),
                 }
-            )
+                log_event(Path(cfg.log_dir), degrade_event)
+                _emit_console(
+                    {
+                        "timestamp": degrade_event["timestamp"],
+                        "status": degrade_event["status"],
+                        "is_qualified": "-",
+                        "is_handed_off": "-",
+                        "file_path": degrade_event["file_path"],
+                        "result": degrade_event["result"],
+                    }
+                )
+                _emit_prefect_system_error(
+                    f"prefect_degraded_to_local watch_dir={degrade_event['file_path']} "
+                    f"error={type(retry_exc).__name__}: {retry_exc}"
+                )
 
     run_collector(cfg)
     return 0
